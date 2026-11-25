@@ -1,5 +1,6 @@
 export interface Option { id: number; name: string }
 export interface OfferShort { id: number; name: string; state: string }
+export interface Country { code: string; name: string }
 
 export type Meta = {
     prefix: string
@@ -7,6 +8,7 @@ export type Meta = {
     domains: Option[]
     groups: Option[]
     sources: Option[]
+    countries?: Country[] // список для выбора страны в форме
     notes: Record<string, string>
     defaults: {
         domain_id: number | null
@@ -58,5 +60,6 @@ export interface Stream {
     position: number
     has_offers: boolean   // false = поток-редирект: рисуем только заголовок
     dirty: boolean        // true = поток жёлтый, показываем Push и Cancel
+    keitaro_changed?: boolean // только после Fetch: черновик сохранён, но Keitaro под ним поменялся
     offers: StreamOffer[]
 }

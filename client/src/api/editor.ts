@@ -18,9 +18,13 @@ export const getMyCampaigns = () => request<MyCampaign[]>('/campaigns?mine=true'
 export const getSavedStreams = (campaignId: number) =>
     request<{ campaign_id: number; streams: Stream[] }>(`/campaigns/${campaignId}/streams`)
 
-// Fetch Streams: reads Keitaro and reconciles it with our DB
-export const fetchStreams = (campaignId: number) =>
-    post<{ campaign: { id: number; name: string }; streams: Stream[] }>(`/campaigns/${campaignId}/fetch`)
+// Fetch Streams: reads Keitaro and reconciles it with our DB.
+// A stream is updated as a whole: without a draft it is taken from Keitaro, with a draft the draft is kept.
+// discardDrafts = true throws the unpushed drafts away and loads every stream from Keitaro.
+export const fetchStreams = (campaignId: number, discardDrafts = false) =>
+    post<{ campaign: { id: number; name: string }; streams: Stream[] }>(
+        `/campaigns/${campaignId}/fetch${discardDrafts ? '?discard_drafts=true' : ''}`,
+    )
 
 export const addOffer = (streamId: number, offerId: number) =>
     post<Stream>(`/streams/${streamId}/offers`, { offer_id: offerId })

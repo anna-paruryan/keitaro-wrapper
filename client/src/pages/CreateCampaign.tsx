@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { createCampaign, getMeta } from '@/api/compaigns.ts'
 import OfferSearch from '@/components/OfferSearch'
+import CountryPicker from '@/components/CountryPicker'
 import type { CreateCampaignResult, Option, OfferShort } from '@/types'
 
 const nameOf = (list: Option[], id: number | null) =>
@@ -12,13 +13,13 @@ export default function CreateCampaign() {
     const queryClient = useQueryClient()
     const meta = useQuery({ queryKey: ['meta'], queryFn: getMeta })
     const [name, setName] = useState('')
-    const [geo, setGeo] = useState('')
+    const [geo, setGeo] = useState<string[]>([]) // коды стран из справочника, свободного текста больше нет
     const [offer, setOffer] = useState<OfferShort | null>(null)
     const [result, setResult] = useState<CreateCampaignResult | null>(null)
 
     const create = useMutation({
         mutationFn: (chosen: OfferShort) =>
-            createCampaign({ name: name.trim(), geo: geo.trim(), offer_id: chosen.id }),
+            createCampaign({ name: name.trim(), geo: geo.join(','), offer_id: chosen.id }),
         onMutate: () => setResult(null),
         onSuccess: (data) => {
             setResult(data)
@@ -41,7 +42,7 @@ export default function CreateCampaign() {
 
     const typed = name.trim()
     const fullName = typed.startsWith(prefix) ? typed : `${prefix}${typed}` // the backend adds the prefix only once
-    const canCreate = typed !== '' && geo.trim() !== '' && offer !== null && !create.isPending
+    const canCreate = typed !== '' && geo.length > 0 && offer !== null && !create.isPending
 
     return (
         <>
@@ -75,17 +76,16 @@ export default function CreateCampaign() {
 
                     <div className="field">
                         <label htmlFor="geo">Geo</label>
-                        <input
+                        <CountryPicker
                             id="geo"
-                            className="input"
-                            placeholder="MX,AU,RO"
+                            countries={meta.data.countries ?? []}
                             value={geo}
-                            onChange={(e) => {
+                            onChange={(codes) => {
                                 touch()
-                                setGeo(e.target.value)
+                                setGeo(codes)
                             }}
                         />
-                        <span className="muted">Two-letter country codes, comma-separated.</span>
+                        <span className="muted">Type a country name or code and pick it from the list.</span>
                     </div>
                 </div>
 

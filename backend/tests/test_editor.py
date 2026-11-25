@@ -78,7 +78,7 @@ def test_fetch_shows_streams_and_a_plain_redirect_stream(http, fake):
     # поток без офферов - просто заголовок: ни фильтров, ни адреса мы не разбираем
     assert redirect == {
         "id": redirect["id"], "campaign_id": cid, "name": "AU → Google", "position": 1,
-        "has_offers": False, "dirty": False, "offers": [],
+        "has_offers": False, "dirty": False, "keitaro_changed": False, "offers": [],
     }
     assert offers["id"] == sid and offers["has_offers"] and not offers["dirty"]
     assert offers["offers"][0] == {
@@ -323,6 +323,162 @@ def test_fetch_keeps_unpublished_changes(http, fake):
     stream = offers_stream(fetch(http, cid))
     assert rows(stream) == [(101, 25, "active"), (102, 25, "active"), (103, 25, "active"), (105, 25, "new")]
     assert stream["dirty"] is True
+
+
+# ------------------------------------------------------------------ Fetch при несохранённом черновике
+def set_keitaro_offers(fake, sid, *pairs):
+    fake.streams[sid]["offers"] = [{"offer_id": o, "share": s, "state": "active"} for o, s in pairs]
+
+
+def draft_30_35_35(http, fake):
+    """В Keitaro 30/70; в черновике 101 закреплён на 30 и добавлен 103: 30/35/35."""
+    cid, sid = fake.seed_campaign(f"{PREFIX}c", [(101, 30), (102, 70)])
+    fetch(http, cid)
+    pin(http, sid, 101)
+    assert rows(add(http, sid, 103)) == [(101, 30, "active"), (102, 35, "active"), (103, 35, "new")]
+    return cid, sid
+
+
+def test_fetch_with_a_draft_keeps_the_whole_draft_when_keitaro_changed(http, fake):
+    """Замечание ревью: Fetch обновлял только нетронутые строки, и доли становились 10/35/35 = 80."""
+    cid, sid = draft_30_35_35(http, fake)
+    set_keitaro_offers(fake, sid, (101, 10), (102, 90))  # кто-то поменял доли прямо в Keitaro
+
+    stream = offers_stream(fetch(http, cid))
+    assert rows(stream) == [(101, 30, "active"), (102, 35, "active"), (103, 35, "new")]  # черновик целиком
+    assert stream["dirty"] is True
+    assert stream["keitaro_changed"] is True  # UI предупреждает: Push перезапишет правку в Keitaro
+    assert writes(fake) == []
+
+
+def test_fetch_without_a_draft_takes_keitaro_and_reports_no_conflict(http, fake):
+    cid, sid = fake.seed_campaign(f"{PREFIX}c", [(101, 30), (102, 70)])
+    fetch(http, cid)
+    set_keitaro_offers(fake, sid, (101, 10), (102, 90))
+    stream = offers_stream(fetch(http, cid))
+    assert rows(stream) == [(101, 10, "active"), (102, 90, "active")]
+    assert stream["dirty"] is False and stream["keitaro_changed"] is False
+
+
+def test_fetch_with_an_unchanged_keitaro_is_not_a_conflict(http, fake):
+    cid, sid = draft_30_35_35(http, fake)
+    stream = offers_stream(fetch(http, cid))
+    assert stream["dirty"] is True and stream["keitaro_changed"] is False
+
+
+def test_push_after_a_conflict_writes_the_draft(http, fake):
+    cid, sid = draft_30_35_35(http, fake)
+    set_keitaro_offers(fake, sid, (101, 10), (102, 90))
+    fetch(http, cid)
+    stream = push(http, sid)
+    assert keitaro_offers(fake, sid) == [(101, 30, "active"), (102, 35, "active"), (103, 35, "active")]
+    assert stream["dirty"] is False
+
+
+def test_cancel_after_a_conflict_takes_the_keitaro_version(http, fake):
+    cid, sid = draft_30_35_35(http, fake)
+    set_keitaro_offers(fake, sid, (101, 10), (102, 90))
+    fetch(http, cid)
+    stream = cancel(http, sid)
+    assert rows(stream) == [(101, 10, "active"), (102, 90, "active")]
+    assert stream["dirty"] is False
+
+
+def test_fetch_with_discard_drafts_loads_everything_from_keitaro(http, fake):
+    cid, sid = draft_30_35_35(http, fake)
+    set_keitaro_offers(fake, sid, (101, 10), (102, 90))
+    r = http.post(f"/api/campaigns/{cid}/fetch", params={"discard_drafts": "true"})
+    assert r.status_code == 200, r.text
+    stream = offers_stream(r.json())
+    assert rows(stream) == [(101, 10, "active"), (102, 90, "active")]  # добавленный в черновике 103 выброшен
+    assert stream["dirty"] is False and stream["keitaro_changed"] is False
+    assert stream["offers"][0]["pinned"] is True  # закрепление - настройка, а не черновик: остаётся
+
+
+def test_offer_added_in_keitaro_under_a_draft_does_not_break_the_draft(http, fake):
+    cid, sid = draft_30_35_35(http, fake)
+    set_keitaro_offers(fake, sid, (101, 30), (102, 40), (104, 30))
+    stream = offers_stream(fetch(http, cid))
+    # 104 виден серым: его нет в черновике, сумма черновика по-прежнему 100
+    assert rows(stream) == [(101, 30, "active"), (102, 35, "active"), (103, 35, "new"), (104, 0, "removed")]
+    assert stream["keitaro_changed"] is True
+    assert rows(cancel(http, sid)) == [(101, 30, "active"), (102, 40, "active"), (104, 30, "active")]
+
+
+def test_offer_removed_in_keitaro_under_a_draft_stays_in_the_draft_as_new(http, fake):
+    cid, sid = draft_30_35_35(http, fake)
+    set_keitaro_offers(fake, sid, (101, 100))
+    stream = offers_stream(fetch(http, cid))
+    assert rows(stream) == [(101, 30, "active"), (102, 35, "new"), (103, 35, "new")]
+    push(http, sid)
+    assert keitaro_offers(fake, sid) == [(101, 30, "active"), (102, 35, "active"), (103, 35, "active")]
+
+
+def test_after_any_fetch_every_draft_adds_up_to_100(http, fake):
+    """Перебор: правка черновика x правка в Keitaro. Ни одна комбинация не даёт сумму не 100."""
+    fake.offers.append({"id": 105, "name": "Fourth OFFER", "state": "active"})
+    drafts = {
+        "add": lambda sid: add(http, sid, 103),
+        "pin+add": lambda sid: (pin(http, sid, 101), add(http, sid, 103)),
+        "remove": lambda sid: remove(http, sid, 102),
+        "add+remove": lambda sid: (add(http, sid, 105), remove(http, sid, 101)),
+        "nothing": lambda sid: None,
+    }
+    externals = {
+        "shares": [(101, 10), (102, 90)],
+        "added": [(101, 50), (102, 25), (104, 25)],
+        "removed": [(102, 100)],
+        "replaced": [(103, 60), (104, 40)],
+        "same": [(101, 30), (102, 70)],
+    }
+    for d_name, draft in drafts.items():
+        for e_name, ext in externals.items():
+            cid, sid = fake.seed_campaign(f"{PREFIX}{d_name}-{e_name}", [(101, 30), (102, 70)])
+            fetch(http, cid)
+            draft(sid)
+            set_keitaro_offers(fake, sid, *ext)
+            stream = offers_stream(fetch(http, cid))
+            live = [o["share"] for o in stream["offers"] if o["status"] != "removed"]
+            assert sum(live) == 100, (d_name, e_name, rows(stream))
+
+
+# ------------------------------------------------------------------ пикер офферов
+def picker(http, sid, **params):
+    r = http.get("/api/offers", params={"stream_id": sid, **params})
+    assert r.status_code == 200, r.text
+    return [o["id"] for o in r.json()]
+
+
+def test_picker_does_not_suggest_offers_of_the_stream(http, fake):
+    """Замечание ревью: пикер в редакторе показывал офферы, которые уже стоят в потоке."""
+    cid, sid = three_offers(fake)
+    fetch(http, cid)
+    assert picker(http, sid) == [105]
+    assert picker(http, sid, q="fourth") == [105]
+    assert picker(http, sid, q="mixfuw") == []  # 101 в потоке
+
+    add(http, sid, 105)
+    assert picker(http, sid) == []
+
+
+def test_picker_hides_grey_offers_too_they_have_bring_back(http, fake):
+    cid, sid = three_offers(fake)
+    fetch(http, cid)
+    remove(http, sid, 102)
+    assert 102 not in picker(http, sid)
+
+
+def test_picker_limit_counts_only_offers_that_can_be_added(http, fake):
+    cid, sid = three_offers(fake)
+    fetch(http, cid)
+    assert picker(http, sid, limit=1) == [105]  # фильтр до среза, а не после
+
+
+def test_offer_search_without_stream_returns_everything(http, fake):
+    cid, sid = three_offers(fake)
+    fetch(http, cid)
+    assert [o["id"] for o in http.get("/api/offers").json()] == [105, 103, 102, 101]
+    assert picker(http, 424242) == [105, 103, 102, 101]  # неизвестный поток: исключать нечего
 
 
 def test_fetch_forgets_streams_deleted_in_keitaro(http, fake):

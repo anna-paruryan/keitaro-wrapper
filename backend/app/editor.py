@@ -2,7 +2,9 @@
 
 Как это устроено (коротко):
 
-* Fetch читает потоки из Keitaro и кладёт их в нашу базу («блокнот»).
+* Fetch читает потоки из Keitaro и кладёт их в нашу базу («блокнот»). Поток - неделимая единица:
+  без черновика он целиком берётся из Keitaro, с черновиком черновик целиком остаётся как был
+  (обновляется только «что сейчас в Keitaro»). Построчное смешивание давало доли вроде 10/35/35 = 80.
 * Add / Remove / Bring Back / Pin меняют только блокнот, Keitaro не трогают.
 * Push отправляет в Keitaro итоговый список офферов потока и обновляет «что сейчас в Keitaro».
 * Cancel выбрасывает всё, что ещё не отправлено.
@@ -56,8 +58,12 @@ def stream_dirty(s: Stream) -> bool:
     return any(offer_dirty(o) for o in s.offers)
 
 
-def serialize_stream(s: Stream) -> dict:
-    """То, что получает React. Поток без офферов - просто заголовок, offers = []."""
+def serialize_stream(s: Stream, keitaro_changed: bool = False) -> dict:
+    """То, что получает React. Поток без офферов - просто заголовок, offers = [].
+
+    keitaro_changed: только в ответе Fetch - черновик сохранён, но Keitaro за это время поменялся
+    (UI предупреждает: Push перезапишет эти изменения, Cancel возьмёт версию из Keitaro).
+    """
     return {
         "id": s.keitaro_id,
         "campaign_id": s.campaign_keitaro_id,
@@ -65,6 +71,7 @@ def serialize_stream(s: Stream) -> dict:
         "position": s.position,
         "has_offers": s.has_offers,
         "dirty": stream_dirty(s),
+        "keitaro_changed": keitaro_changed,
         "offers": [
             {
                 "offer_id": o.offer_id,
@@ -135,56 +142,72 @@ def _get_row(stream: Stream, offer_id: int) -> StreamOffer:
     return row
 
 
-def saved_streams(db: Session, campaign_id: int) -> dict:
+def saved_streams(db: Session, campaign_id: int, keitaro_changed: frozenset[int] = frozenset()) -> dict:
     """Что лежит в блокноте (без запроса в Keitaro): чтобы после перезагрузки страницы жёлтые потоки не пропали."""
     streams = db.scalars(select(Stream).where(Stream.campaign_keitaro_id == campaign_id)).all()
-    return {"campaign_id": campaign_id, "streams": [serialize_stream(s) for s in _sorted(list(streams))]}
+    return {
+        "campaign_id": campaign_id,
+        "streams": [serialize_stream(s, s.keitaro_id in keitaro_changed) for s in _sorted(list(streams))],
+    }
+
+
+def offer_ids_in_stream(db: Session, stream_id: int) -> set[int]:
+    """Офферы, у которых в потоке уже есть строка (в том числе серая: её возвращают кнопкой Bring Back).
+    Пикер их не предлагает. Неизвестный поток - пустое множество."""
+    stream = db.scalar(select(Stream).where(Stream.keitaro_id == stream_id))
+    return {o.offer_id for o in stream.offers} if stream is not None else set()
 
 
 # --------------------------------------------------------------------------- Fetch
-def _reconcile(stream: Stream, k_offers: list[dict], names: dict[int, str]) -> None:
-    """Сверяет строки блокнота с тем, что сейчас в Keitaro."""
-    live = {o["offer_id"]: o for o in k_offers if o["state"] == "active"}
+def _reconcile(stream: Stream, k_offers: list[dict], names: dict[int, str], keep_draft: bool) -> bool:
+    """Сверяет поток блокнота с Keitaro. Поток обновляется только целиком, строки по одной не смешиваем.
+
+    * keep_draft=False: черновика нет (или его выбросили) - поток становится копией Keitaro.
+    * keep_draft=True: у потока есть неотправленный черновик - доли, Remove и Add в нём не трогаем,
+      обновляем только published_share («что сейчас в Keitaro»). Сумма долей черновика остаётся 100.
+
+    Возвращает True, если Keitaro поменялся с прошлого Fetch/Push (для keep_draft это конфликт).
+    """
+    live = {o["offer_id"]: o["share"] for o in k_offers if o["state"] == "active"}
+    before = {o.offer_id: o.published_share for o in stream.offers if o.published_share is not None}
     rows = {o.offer_id: o for o in stream.offers}
 
-    for offer_id, k in live.items():
-        row = rows.get(offer_id)
-        if row is None:  # оффер добавили прямо в Keitaro
-            stream.offers.append(
-                StreamOffer(
-                    offer_id=offer_id,
-                    offer_name=names.get(offer_id) or f"Offer #{offer_id}",
-                    share=k["share"],
-                    published_share=k["share"],
-                )
-            )
-            continue
-        was_clean = not offer_dirty(row)  # проверяем ДО обновления published_share
-        row.published_share = k["share"]
-        row.draft_added = False
-        if was_clean:  # своих правок нет: берём то, что в Keitaro
-            row.removed = False
-            row.share = k["share"]
+    def new_row(offer_id: int) -> StreamOffer:
+        # Новая строка всегда входит серой (share=0): в черновике её нет, сумму черновика она не ломает.
+        # Без черновика ниже она получит долю из Keitaro вместе с остальными.
+        row = StreamOffer(offer_id=offer_id, offer_name=names.get(offer_id) or f"Offer #{offer_id}", share=0, removed=True)
+        stream.offers.append(row)
+        rows[offer_id] = row
+        return row
 
+    for offer_id in live:  # оффер добавили прямо в Keitaro
+        if offer_id not in rows:
+            new_row(offer_id)
     for k in k_offers:  # выключен в Keitaro, а у нас его не было: показываем серым, чтобы можно было вернуть
-        if k["state"] != "active" and k["offer_id"] not in rows and k["offer_id"] not in live:
-            stream.offers.append(
-                StreamOffer(offer_id=k["offer_id"], offer_name=names.get(k["offer_id"]) or f"Offer #{k['offer_id']}", share=0, removed=True)
-            )
-            rows[k["offer_id"]] = stream.offers[-1]
+        if k["offer_id"] not in rows:
+            new_row(k["offer_id"])
 
-    for offer_id, row in list(rows.items()):
-        if offer_id in live or row.published_share is None:
-            continue  # он и так был «не в Keitaro»: архивная или новая строка, оставляем
-        # Оффер был в Keitaro, а теперь его там нет: его убрали руками. Показываем как наш Remove, уже опубликованный.
-        row.published_share = None
-        row.removed = True
-        row.share = 0
-        row.pinned = False
-        row.draft_added = False
+    # Снимок «что сейчас в Keitaro» обновляем всегда
+    for offer_id, row in rows.items():
+        row.published_share = live.get(offer_id)
+        if offer_id in live:
+            row.draft_added = False  # оффер уже в Keitaro: Cancel вернёт его долю, а не удалит строку
+
+    if not keep_draft:  # черновика нет: весь поток = Keitaro (как после Cancel)
+        for row in list(stream.offers):
+            if row.offer_id in live:
+                row.removed, row.share = False, live[row.offer_id]
+            elif row.draft_added:
+                stream.offers.remove(row)
+            else:
+                row.removed, row.share, row.pinned = True, 0, False
+
+    return before != live
 
 
-def fetch_streams(db: Session, client: KeitaroClient, settings: Settings, campaign_id: int) -> dict:
+def fetch_streams(
+    db: Session, client: KeitaroClient, settings: Settings, campaign_id: int, discard_drafts: bool = False
+) -> dict:
     campaign = _load_campaign(client, settings, campaign_id, for_edit=True)
     raw_streams = [s for s in client.list_campaign_streams(campaign_id) if isinstance(s, dict) and s.get("id") is not None]
 
@@ -194,6 +217,7 @@ def fetch_streams(db: Session, client: KeitaroClient, settings: Settings, campai
     names = {**known_names, **(_offer_names(client, settings, need) if need else {})}
 
     seen: set[int] = set()
+    conflicts: set[int] = set()  # черновик сохранён, но Keitaro под ним поменялся
     for raw in raw_streams:
         sid = int(raw["id"])
         seen.add(sid)
@@ -205,14 +229,16 @@ def fetch_streams(db: Session, client: KeitaroClient, settings: Settings, campai
         stream.position = int(raw.get("position") or 0)
         stream.has_offers = _is_offers_stream(raw)
         if stream.has_offers:
-            _reconcile(stream, _stream_offers(raw), names)
+            keep_draft = not discard_drafts and stream_dirty(stream)  # решаем ДО сверки, по всему потоку
+            if _reconcile(stream, _stream_offers(raw), names, keep_draft) and keep_draft:
+                conflicts.add(sid)
 
     for sid, stream in existing.items():  # поток удалили в Keitaro
         if sid not in seen:
             db.delete(stream)
     db.commit()
 
-    result = saved_streams(db, campaign_id)
+    result = saved_streams(db, campaign_id, frozenset(conflicts))
     result["campaign"] = {"id": campaign_id, "name": str(campaign.get("name") or "")}
     return result
 

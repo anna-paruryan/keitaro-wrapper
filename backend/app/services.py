@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .config import Settings
+from .countries import country_options, is_country
 from .keitaro import KeitaroClient, KeitaroError
 from .models import Campaign
 
@@ -35,7 +36,7 @@ _GEO_SPLIT = re.compile(r"[\s,;]+")
 
 
 def parse_geo(raw: str) -> list[str]:
-    """`mx, AU;ro` -> ['MX', 'AU', 'RO']."""
+    """`mx, AU;ro` -> ['MX', 'AU', 'RO']. Пропускает только реальные коды стран (ISO 3166-1), `XX` - ошибка."""
     codes: list[str] = []
     for part in _GEO_SPLIT.split(raw.strip()):
         if not part:
@@ -43,6 +44,9 @@ def parse_geo(raw: str) -> list[str]:
         code = part.upper()
         if not re.fullmatch(r"[A-Z]{2}", code):
             raise AppError(422, f"Invalid geo code '{part}': a two-letter country code is required, e.g. AU or MX.")
+        if not is_country(code):
+            hint = " For the United Kingdom use GB." if code == "UK" else ""
+            raise AppError(422, f"Unknown country code '{code}': use an ISO 3166-1 code, e.g. AU or MX.{hint}")
         if code not in codes:
             codes.append(code)
     if not codes:
@@ -105,8 +109,14 @@ class OffersCache:
 offers_cache = OffersCache()
 
 
-def search_offers(client: KeitaroClient, settings: Settings, q: str, limit: int = 15) -> list[dict]:
+def search_offers(
+    client: KeitaroClient, settings: Settings, q: str, limit: int = 15, exclude: Optional[set[int]] = None
+) -> list[dict]:
+    """Автокомплит. `exclude` - офферы, которые уже стоят в потоке: их не предлагаем.
+    Фильтруем до среза по `limit`, иначе на первой странице могло остаться меньше подсказок."""
     items = offers_cache.get(client, settings.offers_cache_ttl)
+    if exclude:
+        items = [o for o in items if o["id"] not in exclude]
     q = q.strip().lower()
     if not q:
         return items[:limit]
@@ -204,6 +214,7 @@ def load_meta(client: KeitaroClient, settings: Settings) -> dict:
         "domains": domains,
         "groups": groups,
         "sources": sources,
+        "countries": country_options(),  # для выпадающего списка вместо свободного текста
         "notes": notes,
         "defaults": {
             "domain_id": domain["id"] if domain else None,

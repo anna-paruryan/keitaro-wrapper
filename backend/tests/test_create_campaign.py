@@ -1,3 +1,4 @@
+import pytest
 from conftest import PREFIX
 
 
@@ -83,6 +84,29 @@ def test_invalid_geo_is_rejected_before_touching_keitaro(http, fake):
     assert resp.status_code == 422
     assert "AUS" in resp.json()["detail"]
     assert fake.paths("POST", "campaigns") == []
+
+
+@pytest.mark.parametrize("geo", ["XX", "MX,XX", "ZZ", "AA"])
+def test_unknown_country_is_rejected_before_touching_keitaro(http, fake, geo):
+    """Замечание ревью: XX проходил и в форме, и в API."""
+    resp = create(http, geo=geo)
+    assert resp.status_code == 422
+    assert "Unknown country code" in resp.json()["detail"]
+    assert fake.paths("POST", "campaigns") == []
+
+
+def test_uk_is_rejected_with_a_hint(http):
+    resp = create(http, geo="UK")
+    assert resp.status_code == 422
+    assert "GB" in resp.json()["detail"]
+
+
+def test_meta_returns_the_country_list_for_the_form(http):
+    countries = http.get("/api/meta").json()["countries"]
+    codes = {c["code"] for c in countries}
+    assert {"MX", "AU", "RO", "GB"} <= codes
+    assert "XX" not in codes and "UK" not in codes
+    assert {"code": "MX", "name": "Mexico"} in countries
 
 
 def test_empty_geo_is_rejected(http):

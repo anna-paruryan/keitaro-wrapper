@@ -50,10 +50,13 @@ def meta(client: KeitaroClient = Depends(get_client), settings: Settings = Depen
 def offers(
     q: str = "",
     limit: int = Query(15, ge=1, le=50),
+    stream_id: Optional[int] = Query(None, description="Пикер редактора: не предлагать офферы, которые уже стоят в этом потоке"),
+    db: Session = Depends(get_db),
     client: KeitaroClient = Depends(get_client),
     settings: Settings = Depends(get_settings_dep),
 ):
-    return services.search_offers(client, settings, q, limit)
+    exclude = editor.offer_ids_in_stream(db, stream_id) if stream_id is not None else None
+    return services.search_offers(client, settings, q, limit, exclude=exclude)
 
 
 @router.post("/campaigns", status_code=201)
@@ -102,12 +105,17 @@ def saved_streams(campaign_id: int, db: Session = Depends(get_db)):
 @router.post("/campaigns/{campaign_id}/fetch")
 def fetch_streams(
     campaign_id: int,
+    discard_drafts: bool = Query(False, description="Выбросить неотправленные черновики и взять всё из Keitaro"),
     db: Session = Depends(get_db),
     client: KeitaroClient = Depends(get_client),
     settings: Settings = Depends(get_settings_dep),
 ):
-    """Fetch Streams: читает потоки из Keitaro и сверяет их с блокнотом. В Keitaro ничего не меняет."""
-    return editor.fetch_streams(db, client, settings, campaign_id)
+    """Fetch Streams: читает потоки из Keitaro и сверяет их с блокнотом. В Keitaro ничего не меняет.
+
+    Поток обновляется целиком: без черновика - берём Keitaro, с черновиком - черновик не трогаем
+    (и помечаем keitaro_changed, если Keitaro успел поменяться). С discard_drafts=true черновики выбрасываются.
+    """
+    return editor.fetch_streams(db, client, settings, campaign_id, discard_drafts=discard_drafts)
 
 
 @router.get("/campaigns/{campaign_id}/changes")
